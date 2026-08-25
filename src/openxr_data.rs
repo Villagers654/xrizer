@@ -209,6 +209,40 @@ fn resolve_tracking_origin(origin: vr::ETrackingUniverseOrigin) -> vr::ETracking
     }
 }
 
+fn recentered_space_pose(
+    origin: vr::ETrackingUniverseOrigin,
+    xr::Posef {
+        mut position,
+        orientation,
+    }: xr::Posef,
+) -> xr::Posef {
+    // A standing origin must remain on the physical floor. Moving it to the
+    // HMD's eye height makes applications see the user at floor level after a
+    // recenter. Seated origins intentionally use the current HMD position.
+    if origin == vr::ETrackingUniverseOrigin::Standing {
+        position.y = 0.0;
+    }
+
+    let (twist, _) = swing_twist_decomposition(
+        Quat::from_xyzw(orientation.x, orientation.y, orientation.z, orientation.w),
+        Vec3::Y,
+    )
+    .unwrap_or_else(|| {
+        warn!("Couldn't decompose rotation - using identity");
+        (Quat::IDENTITY, Quat::IDENTITY)
+    });
+
+    xr::Posef {
+        position,
+        orientation: xr::Quaternionf {
+            x: twist.x,
+            y: twist.y,
+            z: twist.z,
+            w: twist.w,
+        },
+    }
+}
+
 impl<C: Compositor> OpenXrData<C> {
     pub fn new(injector: &Injector) -> Result<Self, InitError> {
         #[cfg(all(not(test), feature = "static-openxr"))]
@@ -409,38 +443,18 @@ impl<C: Compositor> OpenXrData<C> {
             ..
         } = &mut **guard;
 
-        let reset_space = |ref_space, adjusted_space: &mut xr::Space, ty| {
-            let xr::Posef {
-                position,
-                orientation,
-            } = view_space
+        let reset_space = |origin, ref_space, adjusted_space: &mut xr::Space, ty| {
+            let pose = view_space
                 .locate(ref_space, self.display_time.get())
                 .unwrap()
                 .pose;
-            // Only set the rotation around the y axis
-            let (twist, _) = swing_twist_decomposition(
-                Quat::from_xyzw(orientation.x, orientation.y, orientation.z, orientation.w),
-                Vec3::Y,
-            )
-            .unwrap_or_else(|| {
-                warn!("Couldn't decompose rotation - using identity");
-                (Quat::IDENTITY, Quat::IDENTITY)
-            });
+            let pose = recentered_space_pose(origin, pose);
+            info!(
+                "Recentering {origin:?} tracking space at [{:.3}, {:.3}, {:.3}]",
+                pose.position.x, pose.position.y, pose.position.z
+            );
 
-            *adjusted_space = session
-                .create_reference_space(
-                    ty,
-                    xr::Posef {
-                        position,
-                        orientation: xr::Quaternionf {
-                            x: twist.x,
-                            y: twist.y,
-                            z: twist.z,
-                            w: twist.w,
-                        },
-                    },
-                )
-                .unwrap();
+            *adjusted_space = session.create_reference_space(ty, pose).unwrap();
         };
 
         match origin {
@@ -448,11 +462,13 @@ impl<C: Compositor> OpenXrData<C> {
                 // RawAndUncalibrated has no calibration to reset
             }
             vr::ETrackingUniverseOrigin::Standing => reset_space(
+                origin,
                 stage_space_reference,
                 stage_space_adjusted,
                 xr::ReferenceSpaceType::STAGE,
             ),
             vr::ETrackingUniverseOrigin::Seated => reset_space(
+                origin,
                 local_space_reference,
                 local_space_adjusted,
                 xr::ReferenceSpaceType::LOCAL,
@@ -914,8 +930,12 @@ pub use tests::FakeCompositor;
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameStream, GraphicsBackend, OpenXrData, SessionCreateInfo};
+    use super::{
+        FrameStream, GraphicsBackend, OpenXrData, SessionCreateInfo, recentered_space_pose,
+    };
     use crate::clientcore::Injector;
+    use glam::f32::Quat;
+    use openvr as vr;
     use openxr as xr;
     use std::ffi::CStr;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -972,6 +992,51 @@ mod tests {
                 barrier.wait();
             }
         }
+    }
+
+    fn pose(position: [f32; 3], orientation: Quat) -> xr::Posef {
+        xr::Posef {
+            position: xr::Vector3f {
+                x: position[0],
+                y: position[1],
+                z: position[2],
+            },
+            orientation: xr::Quaternionf {
+                x: orientation.x,
+                y: orientation.y,
+                z: orientation.z,
+                w: orientation.w,
+            },
+        }
+    }
+
+    #[test]
+    fn standing_recenter_keeps_origin_on_floor() {
+        let yaw = Quat::from_rotation_y(0.7);
+        let recentered = recentered_space_pose(
+            vr::ETrackingUniverseOrigin::Standing,
+            pose([1.0, 1.72, -2.0], yaw),
+        );
+
+        assert_eq!(recentered.position.x, 1.0);
+        assert_eq!(recentered.position.y, 0.0);
+        assert_eq!(recentered.position.z, -2.0);
+        assert!((recentered.orientation.y - yaw.y).abs() < 1e-6);
+        assert!((recentered.orientation.w - yaw.w).abs() < 1e-6);
+    }
+
+    #[test]
+    fn seated_recenter_uses_head_position_and_yaw_only() {
+        let recentered = recentered_space_pose(
+            vr::ETrackingUniverseOrigin::Seated,
+            pose([1.0, 1.2, -2.0], Quat::from_rotation_x(0.4)),
+        );
+
+        assert_eq!(recentered.position.y, 1.2);
+        assert!(recentered.orientation.x.abs() < 1e-6);
+        assert!(recentered.orientation.y.abs() < 1e-6);
+        assert!(recentered.orientation.z.abs() < 1e-6);
+        assert!((recentered.orientation.w - 1.0).abs() < 1e-6);
     }
 
     #[test]
