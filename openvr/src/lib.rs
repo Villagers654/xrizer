@@ -2,7 +2,7 @@ mod convert;
 
 pub use bindings::vr::*;
 pub use bindings::{VkInstance_T, VkPhysicalDevice_T};
-pub use convert::space_relation_to_openvr_pose;
+pub use convert::{is_usable_pose, space_relation_to_openvr_pose};
 use std::ffi::{CStr, c_void};
 use std::sync::{Arc, Weak};
 
