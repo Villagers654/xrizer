@@ -1143,6 +1143,14 @@ struct SubmittedEye {
     flip_vertically: bool,
 }
 
+/// Pose/FOV/extent of the last complete projection layer. Re-submitted when the
+/// app ends a frame without both eyes, so the runtime keeps showing the last
+/// released swapchain image instead of an empty (black) frame.
+#[derive(Copy, Clone)]
+struct LastProjection {
+    views: [(xr::Posef, xr::Fovf, xr::Extent2Di); 2],
+}
+
 struct SwapchainData<G: xr::Graphics> {
     swapchain: xr::Swapchain<G>,
     info: xr::SwapchainCreateInfo<G>,
@@ -1160,6 +1168,8 @@ struct FrameController<G: GraphicsBackend> {
     app_fade_grid: bool,
     eyes_submitted: [Option<SubmittedEye>; 2],
     submitting_null: bool,
+    last_projection: Option<LastProjection>,
+    repeated_frames: u64,
     backend: G,
 }
 supported_backends_enum!(enum DynFrameController: FrameController);
@@ -1249,6 +1259,8 @@ impl<G: GraphicsBackend> FrameController<G> {
             app_fade_grid: false,
             eyes_submitted: Default::default(),
             submitting_null: false,
+            last_projection: None,
+            repeated_frames: 0,
             backend,
         }
     }
@@ -1272,6 +1284,8 @@ impl<G: GraphicsBackend> FrameController<G> {
         });
         self.acquire_swapchain_image();
         self.eyes_submitted = Default::default();
+        // The new swapchain has never released an image.
+        self.last_projection = None;
     }
 
     fn acquire_swapchain_image(&mut self) {
@@ -1309,7 +1323,12 @@ impl<G: GraphicsBackend> FrameController<G> {
     }
 
     fn begin_frame(&mut self) {
-        if self.image_acquired {
+        if self.image_acquired && self.last_projection.is_some() {
+            // Previous frame ended incomplete: keep the acquired image for this
+            // frame instead of releasing a half-written one, which would become
+            // the image a repeated projection layer shows.
+            trace!("reusing acquired swapchain image");
+        } else if self.image_acquired {
             tracy_span!("release old swapchain image");
             self.swapchain_data
                 .as_mut()
@@ -1317,9 +1336,10 @@ impl<G: GraphicsBackend> FrameController<G> {
                 .swapchain
                 .release_image()
                 .unwrap();
+            self.image_acquired = false;
         }
 
-        if self.swapchain_data.is_some() {
+        if self.swapchain_data.is_some() && !self.image_acquired {
             self.acquire_swapchain_image();
         }
 
@@ -1431,6 +1451,11 @@ impl<G: GraphicsBackend> FrameController<G> {
 
             let crate::system::ViewData { flags, views } =
                 system.get_views(session_data.current_origin_as_reference_space());
+            let mut eyes = [(
+                xr::Posef::IDENTITY,
+                xr::Fovf::default(),
+                xr::Extent2Di::default(),
+            ); 2];
             proj_layer_views = views
                 .into_iter()
                 .enumerate()
@@ -1458,6 +1483,9 @@ impl<G: GraphicsBackend> FrameController<G> {
                         std::mem::swap(&mut fov.angle_up, &mut fov.angle_down);
                     }
 
+                    if let Some(slot) = eyes.get_mut(eye_index) {
+                        *slot = (pose, fov, extent);
+                    }
                     let sub_image = xr::SwapchainSubImage::new()
                         .swapchain(&swapchain_data.swapchain)
                         .image_array_index(eye_index as u32)
@@ -1471,7 +1499,42 @@ impl<G: GraphicsBackend> FrameController<G> {
                         .pose(pose)
                         .sub_image(sub_image)
                 })
-                .collect()
+                .collect();
+            self.last_projection = Some(LastProjection { views: eyes });
+        } else if self.should_render
+            && !self.submitting_null
+            && let (Some(last), Some(swapchain_data)) =
+                (self.last_projection, self.swapchain_data.as_ref())
+        {
+            // Incomplete frame (e.g. WaitGetPoses handed off before both eyes
+            // were submitted): show the last released image with its own pose
+            // so the runtime reprojects it, instead of a frame without content.
+            self.repeated_frames += 1;
+            if self.repeated_frames.is_power_of_two() {
+                info!(
+                    "repeated last frame for incomplete submit ({} so far)",
+                    self.repeated_frames
+                );
+            }
+            proj_layer_views = last
+                .views
+                .into_iter()
+                .enumerate()
+                .map(|(eye_index, (pose, fov, extent))| {
+                    xr::CompositionLayerProjectionView::new()
+                        .fov(fov)
+                        .pose(pose)
+                        .sub_image(
+                            xr::SwapchainSubImage::new()
+                                .swapchain(&swapchain_data.swapchain)
+                                .image_array_index(eye_index as u32)
+                                .image_rect(xr::Rect2Di {
+                                    extent,
+                                    offset: xr::Offset2Di::default(),
+                                }),
+                        )
+                })
+                .collect();
         }
 
         let mut proj_layer = None;
@@ -2241,6 +2304,127 @@ mod tests {
         assert_eq!(f.submit(vr::EVREye::Right), None);
         f.comp.PostPresentHandoff();
         f.check_frame_state(fakexr::FrameState::Ended);
+    }
+
+    impl Fixture {
+        fn with_ctrl<R>(&self, f: impl FnOnce(&mut FrameController<FakeGraphicsData>) -> R) -> R {
+            let data = self.comp.openxr.session_data.get();
+            let mut lock = data.comp_data.0.lock().unwrap();
+            let DynFrameController::Fake(ctrl) = lock.as_mut().unwrap() else {
+                panic!("Frame controller was not set up or not faked!");
+            };
+            f(ctrl)
+        }
+
+        fn projection_layers(&self) -> u32 {
+            let session = self.comp.openxr.session_data.get().session.as_raw();
+            fakexr::session_last_projection_layers(session)
+        }
+
+        fn repeated(&self) -> u64 {
+            self.with_ctrl(|c| c.repeated_frames)
+        }
+
+        fn releases(&self) -> u64 {
+            self.with_ctrl(|c| {
+                fakexr::swapchain_releases(c.swapchain_data.as_ref().unwrap().swapchain.as_raw())
+            })
+        }
+    }
+
+    #[test]
+    fn incomplete_frame_repeats_last_complete_frame() {
+        let f = Fixture::new();
+        f.ensure_real_session(false);
+
+        // Complete frame: projection layer, nothing repeated.
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.submit(vr::EVREye::Right), None);
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.projection_layers(), 1);
+        assert_eq!(f.repeated(), 0);
+
+        // Only one eye before the handoff: last frame is shown again, the
+        // half-written image stays acquired (not released) for the next frame.
+        let released = f.releases();
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.projection_layers(), 1);
+        assert_eq!(f.repeated(), 1);
+        assert_eq!(f.releases(), released);
+
+        // No eye at all (WaitGetPoses twice): repeated again, still nothing
+        // released and no second acquire (fakexr rejects that).
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.projection_layers(), 1);
+        assert_eq!(f.repeated(), 2);
+        assert_eq!(f.releases(), released);
+
+        // Back to normal: the complete frame releases the kept image once.
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.submit(vr::EVREye::Right), None);
+        assert_eq!(f.releases(), released + 1);
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.projection_layers(), 1);
+        assert_eq!(f.repeated(), 2);
+    }
+
+    #[test]
+    fn incomplete_frame_without_previous_frame_stays_empty() {
+        let f = Fixture::new();
+        f.ensure_real_session(false);
+        f.with_ctrl(|c| c.last_projection = Option::None);
+
+        let released = f.releases();
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.projection_layers(), 0);
+        assert_eq!(f.repeated(), 0);
+
+        // The half-written image is released as before, then a new one acquired.
+        assert_eq!(f.releases(), released + 1);
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.submit(vr::EVREye::Right), None);
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.projection_layers(), 1);
+    }
+
+    #[test]
+    fn incomplete_frame_not_repeated_when_runtime_says_dont_render() {
+        let f = Fixture::new();
+        f.ensure_real_session(false);
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.submit(vr::EVREye::Right), None);
+        assert_eq!(f.wait_get_poses(), None);
+
+        f.with_ctrl(|c| c.should_render = false);
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.projection_layers(), 0);
+        assert_eq!(f.repeated(), 0);
+    }
+
+    #[test]
+    fn recreated_swapchain_is_never_repeated_before_release() {
+        let f = Fixture::new();
+        f.ensure_real_session(false);
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.submit(vr::EVREye::Right), None);
+        assert_eq!(f.wait_get_poses(), None);
+        assert!(f.with_ctrl(|c| c.last_projection.is_some()));
+
+        // A texture of another size recreates the swapchain mid-frame; the new
+        // swapchain has no released image, so nothing may reference it.
+        let width = f.with_ctrl(|c| c.swapchain_data.as_ref().unwrap().info.width);
+        SWAPCHAIN_WIDTH.set(width + 20);
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_ne!(
+            f.with_ctrl(|c| c.swapchain_data.as_ref().unwrap().info.width),
+            width
+        );
+        assert!(f.with_ctrl(|c| c.last_projection.is_none()));
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.projection_layers(), 0);
+        assert_eq!(f.repeated(), 0);
     }
 
     #[test]

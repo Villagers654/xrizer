@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
 use std::sync::{
     Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock, Weak,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc,
 };
 
@@ -154,6 +154,18 @@ pub fn get_suggested_bindings(action: xr::Action, profile: xr::Path) -> Vec<Stri
         .iter()
         .map(|path| instance.get_path_value(*path).unwrap().unwrap())
         .collect()
+}
+
+/// How often an image of this swapchain was released.
+pub fn swapchain_releases(swapchain: xr::Swapchain) -> u64 {
+    let swapchain = swapchain.to_handle().unwrap();
+    swapchain.releases.load(Ordering::Relaxed)
+}
+
+/// Number of projection layers in the session's last xrEndFrame.
+pub fn session_last_projection_layers(session: xr::Session) -> u32 {
+    let session = session.to_handle().unwrap();
+    session.last_projection_layers.load(Ordering::Relaxed)
 }
 
 pub fn session_frame_state(session: xr::Session) -> FrameState {
@@ -555,6 +567,7 @@ struct Session {
     should_render: AtomicBool,
     frame_state: AtomicCell<FrameState>,
     with_trackers: AtomicBool,
+    last_projection_layers: AtomicU32,
 }
 
 impl Session {
@@ -820,6 +833,8 @@ struct ActionStateData {
 
 struct Swapchain {
     image_acquired: AtomicBool,
+    ever_released: AtomicBool,
+    releases: AtomicU64,
 }
 
 impl_handle!(Instance, xr::Instance);
@@ -899,6 +914,7 @@ extern "system" fn create_session(
         should_render: false.into(),
         frame_state: FrameState::Ended.into(),
         with_trackers: false.into(),
+        last_projection_layers: 0.into(),
     });
 
     let tx = sess.event_sender.clone();
@@ -1634,6 +1650,8 @@ extern "system" fn create_swapchain(
     }
     let swap = Arc::new(Swapchain {
         image_acquired: false.into(),
+        ever_released: false.into(),
+        releases: 0.into(),
     });
     unsafe {
         swapchain.write(swap.to_xr());
@@ -1680,7 +1698,10 @@ extern "system" fn acquire_swapchain_image(
     _index: *mut u32,
 ) -> xr::Result {
     let swapchain = get_handle!(swapchain);
-    swapchain.image_acquired.store(true, Ordering::Relaxed);
+    // xrizer only ever holds one image; a second acquire means it lost track.
+    if swapchain.image_acquired.swap(true, Ordering::Relaxed) {
+        return xr::Result::ERROR_CALL_ORDER_INVALID;
+    }
     xr::Result::SUCCESS
 }
 
@@ -1704,6 +1725,8 @@ extern "system" fn release_swapchain_image(
         return xr::Result::ERROR_CALL_ORDER_INVALID;
     }
     swapchain.image_acquired.store(false, Ordering::Relaxed);
+    swapchain.ever_released.store(true, Ordering::Relaxed);
+    swapchain.releases.fetch_add(1, Ordering::Relaxed);
     xr::Result::SUCCESS
 }
 
@@ -1739,8 +1762,34 @@ extern "system" fn begin_frame(
     xr::Result::SUCCESS
 }
 
-extern "system" fn end_frame(session: xr::Session, _info: *const xr::FrameEndInfo) -> xr::Result {
+extern "system" fn end_frame(session: xr::Session, info: *const xr::FrameEndInfo) -> xr::Result {
     let session = get_handle!(session);
+    let mut projections = 0;
+    if let Some(info) = unsafe { info.as_ref() } {
+        for i in 0..info.layer_count as usize {
+            let layer = unsafe { *info.layers.add(i) };
+            if layer.is_null()
+                || unsafe { (*layer).ty } != xr::StructureType::COMPOSITION_LAYER_PROJECTION
+            {
+                continue;
+            }
+            let proj = unsafe { &*(layer as *const xr::CompositionLayerProjection) };
+            for v in 0..proj.view_count as usize {
+                let view = unsafe { &*proj.views.add(v) };
+                let Some(sc) = view.sub_image.swapchain.to_handle() else {
+                    return xr::Result::ERROR_HANDLE_INVALID;
+                };
+                // The runtime shows the last released image; none yet is invalid.
+                if !sc.ever_released.load(Ordering::Relaxed) {
+                    return xr::Result::ERROR_LAYER_INVALID;
+                }
+            }
+            projections += 1;
+        }
+    }
+    session
+        .last_projection_layers
+        .store(projections, Ordering::Relaxed);
     if let Err(e) = transition_frame_state(&session.frame_state, FrameState::Ended) {
         return e;
     }
