@@ -6,7 +6,7 @@ use crate::{
     tracy_span,
 };
 use glam::{Mat3, Quat, Vec3};
-use log::{debug, error, trace, warn};
+use log::{debug, error, info, trace, warn};
 use openvr as vr;
 use openxr as xr;
 use std::ffi::{CStr, CString};
@@ -16,6 +16,53 @@ use std::sync::{Arc, Mutex};
 pub struct ViewData {
     pub flags: xr::ViewStateFlags,
     pub views: [xr::View; 2],
+}
+
+fn fov_usable(f: &xr::Fovf) -> bool {
+    [f.angle_left, f.angle_right, f.angle_up, f.angle_down]
+        .iter()
+        .all(|a| a.is_finite() && a.abs() < 1.55)
+        && f.angle_right - f.angle_left > 0.1
+        && f.angle_up - f.angle_down > 0.1
+}
+
+fn views_debug(views: &[xr::View]) -> String {
+    views
+        .iter()
+        .map(|v| format!("pose {:?} fov {:?}", v.pose, v.fov))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn views_usable(views: &[xr::View]) -> bool {
+    views.len() == 2
+        && views
+            .iter()
+            .all(|v| openvr::is_usable_pose(&v.pose) && fov_usable(&v.fov))
+}
+
+/// Used only if the runtime never returned sane views: parallel eyes, 64 mm IPD,
+/// roughly 104 degree FOV.
+fn fallback_view_space() -> ViewDataViewSpace {
+    let view = |x: f32| xr::View {
+        pose: xr::Posef {
+            orientation: xr::Quaternionf::IDENTITY,
+            position: xr::Vector3f { x, y: 0.0, z: 0.0 },
+        },
+        fov: xr::Fovf {
+            angle_left: -0.9,
+            angle_right: 0.9,
+            angle_up: 0.9,
+            angle_down: -0.9,
+        },
+    };
+    ViewDataViewSpace {
+        data: ViewData {
+            flags: xr::ViewStateFlags::EMPTY,
+            views: [view(-0.032), view(0.032)],
+        },
+        original_orientations: [Quat::IDENTITY; 2],
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -29,6 +76,12 @@ struct ViewCache {
     view: Option<ViewDataViewSpace>,
     local: Option<ViewData>,
     stage: Option<ViewData>,
+    // Survive reset_views (which runs every frame): the last views the runtime
+    // located with sane values, used while it hands out garbage.
+    last_good_view: Option<ViewDataViewSpace>,
+    last_good_local: Option<ViewData>,
+    last_good_stage: Option<ViewData>,
+    bad_streak: u32,
 }
 
 impl ViewCache {
@@ -39,29 +92,83 @@ impl ViewCache {
         ty: xr::ReferenceSpaceType,
     ) -> ViewData {
         match ty {
-            xr::ReferenceSpaceType::VIEW => {
-                self.view
-                    .get_or_insert_with(|| Self::get_views_view_space(session, display_time))
-                    .data
-            }
+            xr::ReferenceSpaceType::VIEW => self.view_space(session, display_time).data,
             xr::ReferenceSpaceType::LOCAL | xr::ReferenceSpaceType::STAGE => {
-                let view = match ty {
-                    xr::ReferenceSpaceType::LOCAL => &mut self.local,
-                    xr::ReferenceSpaceType::STAGE => &mut self.stage,
-                    _ => unreachable!(),
+                let cached = match ty {
+                    xr::ReferenceSpaceType::LOCAL => self.local,
+                    _ => self.stage,
                 };
-
-                *view.get_or_insert_with(|| {
-                    let view_rots = self
-                        .view
-                        .get_or_insert_with(|| Self::get_views_view_space(session, display_time))
-                        .original_orientations;
-
-                    Self::get_views_other_space(session, display_time, ty, view_rots)
-                })
+                if let Some(v) = cached {
+                    return v;
+                }
+                let view_space = self.view_space(session, display_time);
+                let fresh = Self::get_views_other_space(
+                    session,
+                    display_time,
+                    ty,
+                    view_space.original_orientations,
+                );
+                let (cache, last_good) = match ty {
+                    xr::ReferenceSpaceType::LOCAL => (&mut self.local, &mut self.last_good_local),
+                    _ => (&mut self.stage, &mut self.last_good_stage),
+                };
+                let v = if views_usable(&fresh.views) {
+                    *last_good = Some(fresh);
+                    fresh
+                } else {
+                    // FOV does not depend on the space; poses are unknown -> not valid.
+                    last_good.unwrap_or(ViewData {
+                        flags: xr::ViewStateFlags::EMPTY,
+                        views: view_space.data.views,
+                    })
+                };
+                *cache = Some(v);
+                v
             }
             other => panic!("unexpected reference space type: {other:?}"),
         }
+    }
+
+    /// View-space views for this frame. Some runtimes (seen with WiVRn right after
+    /// session start, for several seconds) return success from xrLocateViews without
+    /// writing the views, i.e. uninitialized memory. Apps such as Revive read the eye
+    /// transform and FOV once and keep them for the whole session, so caching that
+    /// garbage turns every eye pose into NaN. Keep the last sane views instead.
+    fn view_space(&mut self, session: &SessionData, display_time: xr::Time) -> ViewDataViewSpace {
+        if let Some(v) = self.view {
+            return v;
+        }
+        let fresh = Self::get_views_view_space(session, display_time);
+        let v = if views_usable(&fresh.data.views) {
+            if self.bad_streak > 0 {
+                info!(
+                    "runtime views usable again after {} bad locates",
+                    self.bad_streak
+                );
+                self.bad_streak = 0;
+            } else if self.last_good_view.is_none() {
+                info!("first usable views: {}", views_debug(&fresh.data.views));
+            }
+            self.last_good_view = Some(fresh);
+            fresh
+        } else {
+            if self.bad_streak == 0 {
+                warn!(
+                    "runtime returned unusable views (flags {:?}), using {}: {}",
+                    fresh.data.flags,
+                    if self.last_good_view.is_some() {
+                        "last good views"
+                    } else {
+                        "fallback"
+                    },
+                    views_debug(&fresh.data.views)
+                );
+            }
+            self.bad_streak = self.bad_streak.saturating_add(1);
+            self.last_good_view.unwrap_or_else(fallback_view_space)
+        };
+        self.view = Some(v);
+        v
     }
 
     fn get_views_view_space(session: &SessionData, display_time: xr::Time) -> ViewDataViewSpace {
@@ -174,7 +281,12 @@ impl System {
     }
 
     pub fn reset_views(&self) {
-        std::mem::take(&mut *self.views.lock().unwrap());
+        {
+            let mut views = self.views.lock().unwrap();
+            views.view = None;
+            views.local = None;
+            views.stage = None;
+        }
         let session = self.openxr.session_data.get();
         let display_time = self.openxr.display_time.get();
         let mut views = self.views.lock().unwrap();
@@ -1117,5 +1229,72 @@ mod tests {
         test_prop(vr::ETrackedDeviceProperty::SerialNumber_String);
         test_prop(vr::ETrackedDeviceProperty::ManufacturerName_String);
         test_prop(vr::ETrackedDeviceProperty::ControllerType_String);
+    }
+}
+
+#[cfg(test)]
+mod view_check_tests {
+    use super::*;
+
+    fn view(o: xr::Quaternionf, fov: f32) -> xr::View {
+        xr::View {
+            pose: xr::Posef {
+                orientation: o,
+                position: Default::default(),
+            },
+            fov: xr::Fovf {
+                angle_left: -fov,
+                angle_right: fov,
+                angle_up: fov,
+                angle_down: -fov,
+            },
+        }
+    }
+
+    #[test]
+    fn zeroed_views_are_not_usable() {
+        let zero_q = xr::Quaternionf {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 0.0,
+        };
+        assert!(views_usable(&[view(xr::Quaternionf::IDENTITY, 0.9); 2]));
+        assert!(!views_usable(&[view(zero_q, 0.9); 2]));
+        assert!(!views_usable(&[view(xr::Quaternionf::IDENTITY, 0.0); 2]));
+        assert!(!views_usable(
+            &[view(xr::Quaternionf::IDENTITY, f32::NAN); 2]
+        ));
+        assert!(!views_usable(&[view(xr::Quaternionf::IDENTITY, 0.9)]));
+        // values seen from WiVRn right after session start (uninitialized memory)
+        let garbage = xr::View {
+            pose: xr::Posef {
+                orientation: xr::Quaternionf {
+                    x: 1.684e-24,
+                    y: 4.5754e-41,
+                    z: 3e-45,
+                    w: 0.0,
+                },
+                position: xr::Vector3f {
+                    x: 1.46e-39,
+                    y: 1.7e-44,
+                    z: -2.4e-12,
+                },
+            },
+            fov: xr::Fovf {
+                angle_left: 4.04e15,
+                angle_right: 0.0,
+                angle_up: 0.0,
+                angle_down: 1.65e-24,
+            },
+        };
+        assert!(!views_usable(&[garbage; 2]));
+    }
+
+    #[test]
+    fn fallback_views_are_usable() {
+        let f = fallback_view_space();
+        assert!(views_usable(&f.data.views));
+        assert!(f.data.views[0].pose.position.x < 0.0 && f.data.views[1].pose.position.x > 0.0);
     }
 }
