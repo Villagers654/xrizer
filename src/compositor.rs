@@ -15,7 +15,7 @@ use openxr as xr;
 use std::mem::offset_of;
 use std::sync::{
     Arc, Mutex, Once,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
 };
 use std::time::Instant;
 use std::{ffi::c_char, ops::Deref};
@@ -46,6 +46,17 @@ pub struct Compositor {
     /// A timing call was left to the next WaitGetPoses; if another one comes
     /// first, the app is not WaitGetPoses-paced after all.
     timing_deferred: AtomicBool,
+    /// Submit performs/performed a deferred wait/begin itself because the
+    /// render thread started the frame before WaitGetPoses arrived. Set until
+    /// that frame is ended.
+    caught_up: AtomicBool,
+    /// A WaitGetPoses during the current frame already skipped its wait
+    /// (see WaitGetPoses); a second one waits as usual. Reset when a frame ends.
+    wait_skipped: AtomicBool,
+    /// Eyes (bit 0 left, bit 1 right) submitted to the caught-up frame. The
+    /// main thread's handoff for the previous frame may arrive in between and
+    /// must not end the frame with only one eye.
+    caught_up_eyes: AtomicU8,
     focused: Once,
 }
 
@@ -105,6 +116,9 @@ impl Compositor {
             pose_snapshot_frame: Mutex::default(),
             wait_get_poses_paced: false.into(),
             timing_deferred: false.into(),
+            caught_up: false.into(),
+            caught_up_eyes: 0.into(),
+            wait_skipped: false.into(),
             focused: Once::new(),
         }
     }
@@ -432,6 +446,9 @@ impl vr::IVRCompositor029_Interface for Compositor {
         }
 
         let session_data = self.openxr.session_data.get();
+        if *self.frame_state.lock().unwrap() == FrameState::Begun {
+            return vr::EVRCompositorError::None; // already begun, nothing to do
+        }
         if *self.frame_state.lock().unwrap() == FrameState::Submitted {
             if self.wait_get_poses_paced.load(Ordering::Relaxed)
                 && !self.timing_deferred.swap(true, Ordering::Relaxed)
@@ -461,6 +478,8 @@ impl vr::IVRCompositor029_Interface for Compositor {
         *self.timing_mode.lock().unwrap() = timing_mode;
         self.wait_get_poses_paced.store(false, Ordering::Relaxed);
         self.timing_deferred.store(false, Ordering::Relaxed);
+        self.caught_up.store(false, Ordering::Relaxed);
+        self.wait_skipped.store(false, Ordering::Relaxed);
     }
 
     fn GetVulkanDeviceExtensionsRequired(
@@ -808,6 +827,14 @@ impl vr::IVRCompositor029_Interface for Compositor {
         if *self.frame_state.lock().unwrap() != FrameState::Begun {
             return;
         }
+        if self.caught_up.load(Ordering::Relaxed)
+            && self.caught_up_eyes.load(Ordering::Relaxed) != 3
+        {
+            // Handoff from the main thread (for the previous frame) while the
+            // render thread is still submitting the caught-up frame: ending it
+            // now would show the last image twice instead of the new one.
+            return;
+        }
 
         if let Some(ctrl) = frame_lock.as_mut() {
             trace!("presenting frame");
@@ -834,6 +861,8 @@ impl vr::IVRCompositor029_Interface for Compositor {
             .lock()
             .unwrap()
             .advance_to(FrameState::Submitted);
+        self.caught_up.store(false, Ordering::Relaxed);
+        self.wait_skipped.store(false, Ordering::Relaxed);
 
         self.metrics.index.fetch_add(1, Ordering::Relaxed);
         self.metrics
@@ -901,6 +930,23 @@ impl vr::IVRCompositor029_Interface for Compositor {
             return vr::EVRCompositorError::DoNotHaveFocus;
         }
 
+        if *self.frame_state.lock().unwrap() == FrameState::Submitted
+            && self.timing_deferred.swap(false, Ordering::Relaxed)
+        {
+            // The timing call of this frame was left to WaitGetPoses, but the
+            // render thread is already submitting it (the main thread is
+            // late). Without a begun frame the eye would be rejected as
+            // already submitted and the frame lost; perform the deferred
+            // wait and begin now instead.
+            // Set first: a WaitGetPoses racing with the wait below must not
+            // wait (and discard) on its own.
+            self.caught_up_eyes.store(0, Ordering::Relaxed);
+            self.caught_up.store(true, Ordering::Relaxed);
+            let session_data = self.openxr.session_data.get();
+            self.maybe_wait_frame(&session_data);
+            self.maybe_begin_frame(&session_data);
+        }
+
         let mut session_lock = self.openxr.session_data.get();
         let mut frame_lock = session_lock.comp_data.0.lock().unwrap();
 
@@ -955,6 +1001,10 @@ impl vr::IVRCompositor029_Interface for Compositor {
             submit_flags,
         )) {
             return e;
+        }
+        if self.caught_up.load(Ordering::Relaxed) {
+            let bit = if eye == vr::EVREye::Left { 1 } else { 2 };
+            self.caught_up_eyes.fetch_or(bit, Ordering::Relaxed);
         }
         vr::EVRCompositorError::None
     }
@@ -1027,13 +1077,22 @@ impl vr::IVRCompositor029_Interface for Compositor {
         // This should be called every frame - we must regularly poll events
         self.openxr.poll_events();
         self.focused.call_once(|| {});
-        if *self.timing_mode.lock().unwrap()
-            == vr::EVRCompositorTimingMode::Explicit_ApplicationPerformsPostPresentHandoff
-        {
-            self.wait_get_poses_paced.store(true, Ordering::Relaxed);
-        }
+        let explicit_app = *self.timing_mode.lock().unwrap()
+            == vr::EVRCompositorTimingMode::Explicit_ApplicationPerformsPostPresentHandoff;
+        // Only an app already pacing itself with WaitGetPoses can call it early;
+        // the first call after switching modes always waits.
+        let was_paced = explicit_app && self.wait_get_poses_paced.swap(true, Ordering::Relaxed);
         self.timing_deferred.store(false, Ordering::Relaxed);
-        {
+        let state = *self.frame_state.lock().unwrap();
+        // The render thread is still drawing a begun frame (the main thread
+        // is early), or Submit is catching up a frame this call was meant to
+        // wait for: waiting now would discard that frame. Skip the wait once
+        // per frame; a further call waits as usual, so an app that stopped
+        // rendering is still paced.
+        let skip_wait = was_paced
+            && (state == FrameState::Begun || self.caught_up.load(Ordering::Relaxed))
+            && !self.wait_skipped.swap(true, Ordering::Relaxed);
+        if !skip_wait {
             let session_data = self.openxr.session_data.get();
             let timing_mode = *self.timing_mode.lock().unwrap();
             if matches!(
@@ -2320,6 +2379,90 @@ mod tests {
         frame();
         frame();
         frame();
+    }
+
+    /// The render thread starts frame N+1 (timing data, eyes) before the main
+    /// thread's WaitGetPoses arrives. The eyes must not be rejected as already
+    /// submitted, and the late WaitGetPoses must not discard the frame.
+    #[test]
+    fn explicit_timing_submit_before_late_waitgetposes() {
+        let f = Fixture::new();
+        f.ensure_real_session(false);
+        f.comp.SetExplicitTimingMode(
+            vr::EVRCompositorTimingMode::Explicit_ApplicationPerformsPostPresentHandoff,
+        );
+        let normal_frame = || {
+            assert_eq!(f.wait_get_poses(), None);
+            f.check_frame_state(fakexr::FrameState::Waited);
+            assert_eq!(f.comp.SubmitExplicitTimingData(), None);
+            f.check_frame_state(fakexr::FrameState::Begun);
+            assert_eq!(f.submit(vr::EVREye::Left), None);
+            assert_eq!(f.submit(vr::EVREye::Right), None);
+            f.comp.PostPresentHandoff();
+            f.check_frame_state(fakexr::FrameState::Ended);
+        };
+        normal_frame();
+
+        // Late main thread: timing call deferred, eyes come first.
+        assert_eq!(f.comp.SubmitExplicitTimingData(), None);
+        f.check_frame_state(fakexr::FrameState::Ended);
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        f.check_frame_state(fakexr::FrameState::Begun);
+        // The main thread's handoff for the previous frame must not end the
+        // caught-up frame with only one eye.
+        f.comp.PostPresentHandoff();
+        f.check_frame_state(fakexr::FrameState::Begun);
+        // WaitGetPoses arrives mid-frame: must keep the begun frame.
+        assert_eq!(f.wait_get_poses(), None);
+        f.check_frame_state(fakexr::FrameState::Begun);
+        assert_eq!(f.submit(vr::EVREye::Right), None);
+        f.comp.PostPresentHandoff();
+        f.check_frame_state(fakexr::FrameState::Ended);
+
+        // Back to the regular order without losing frames.
+        normal_frame();
+        normal_frame();
+
+        // Late WaitGetPoses after the caught-up frame already ended: regular wait.
+        assert_eq!(f.comp.SubmitExplicitTimingData(), None);
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.submit(vr::EVREye::Right), None);
+        f.comp.PostPresentHandoff();
+        f.check_frame_state(fakexr::FrameState::Ended);
+        normal_frame();
+    }
+
+    /// The main thread calls WaitGetPoses for the next frame while the render
+    /// thread is still drawing the current one: the begun frame must survive
+    /// once, a second early call waits (and discards) as before.
+    #[test]
+    fn explicit_timing_early_waitgetposes_keeps_frame_once() {
+        let f = Fixture::new();
+        f.ensure_real_session(false);
+        f.comp.SetExplicitTimingMode(
+            vr::EVRCompositorTimingMode::Explicit_ApplicationPerformsPostPresentHandoff,
+        );
+        assert_eq!(f.wait_get_poses(), None);
+        assert_eq!(f.comp.SubmitExplicitTimingData(), None);
+        f.check_frame_state(fakexr::FrameState::Begun);
+        assert_eq!(f.submit(vr::EVREye::Left), None);
+        assert_eq!(f.wait_get_poses(), None); // early
+        f.check_frame_state(fakexr::FrameState::Begun);
+        assert_eq!(f.submit(vr::EVREye::Right), None);
+        f.comp.PostPresentHandoff();
+        f.check_frame_state(fakexr::FrameState::Ended);
+
+        // Next frame regular again.
+        assert_eq!(f.wait_get_poses(), None);
+        f.check_frame_state(fakexr::FrameState::Waited);
+        assert_eq!(f.comp.SubmitExplicitTimingData(), None);
+        f.check_frame_state(fakexr::FrameState::Begun);
+
+        // Render thread stalls: first early call skips, the second waits.
+        assert_eq!(f.wait_get_poses(), None);
+        f.check_frame_state(fakexr::FrameState::Begun);
+        assert_eq!(f.wait_get_poses(), None);
+        f.check_frame_state(fakexr::FrameState::Waited);
     }
 
     /// An app that called WaitGetPoses once but then paces only with timing
